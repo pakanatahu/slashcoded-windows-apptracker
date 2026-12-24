@@ -11,7 +11,7 @@ public sealed class Worker : BackgroundService
     private static readonly TimeSpan AllowlistTtl = TimeSpan.FromMinutes(1);
     private readonly ILogger<Worker> _logger;
     private readonly IHttpClientFactory _httpClientFactory;
-    private readonly ITrustedUploadClient _trustedUploadClient;
+    private readonly UploadQueue _queue;
     private readonly IHostTrackingConfigProvider _hostTrackingConfigProvider;
     private readonly ISystemClock _clock;
     private readonly IIdleMonitor _idleMonitor;
@@ -24,7 +24,10 @@ public sealed class Worker : BackgroundService
     private DateTimeOffset _allowlistExpires = DateTimeOffset.MinValue;
     private DesktopWindowSample? _activeSample;
     private DateTimeOffset? _activeStart;
+    private string? _activeProfile;
+    private DateTimeOffset _nextProfileWarning;
     private volatile bool _sleeping;
+    private volatile bool _locked;
     private volatile bool _resetAfterResume;
     private DateTimeOffset _lastLoop = DateTimeOffset.MinValue;
     private DateTimeOffset _nextConfigRefresh = DateTimeOffset.MinValue;
@@ -32,7 +35,7 @@ public sealed class Worker : BackgroundService
 
     public Worker(
         IHttpClientFactory httpClientFactory,
-        ITrustedUploadClient trustedUploadClient,
+        UploadQueue queue,
         IHostTrackingConfigProvider hostTrackingConfigProvider,
         ISystemClock clock,
         IIdleMonitor idleMonitor,
@@ -41,7 +44,7 @@ public sealed class Worker : BackgroundService
         ILogger<Worker> logger)
     {
         _httpClientFactory = httpClientFactory;
-        _trustedUploadClient = trustedUploadClient;
+        _queue = queue;
         _hostTrackingConfigProvider = hostTrackingConfigProvider;
         _clock = clock;
         _idleMonitor = idleMonitor;
@@ -51,6 +54,7 @@ public sealed class Worker : BackgroundService
         _sleepGapThreshold = TimeSpan.FromMinutes(Math.Max(1, _options.SleepGapThresholdMinutes));
         _monitor = monitor;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
+        SystemEvents.SessionSwitch += OnSessionSwitch;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -69,11 +73,24 @@ public sealed class Worker : BackgroundService
         }
         finally
         {
-            await FlushElapsedAsync(_clock.Now, CancellationToken.None, true, _hostTrackingConfigProvider.Current);
+            _allowlistExpires = DateTimeOffset.MinValue;
+            if (!_locked && !_sleeping && !_resetAfterResume)
+                await FlushElapsedAsync(_clock.Now, CancellationToken.None, true, _hostTrackingConfigProvider.Current);
         }
     }
 
     internal async Task TickAsync(CancellationToken cancellationToken)
+    {
+        await ObserveAsync(cancellationToken);
+        if (!_sleeping)
+        {
+            await EnsurePolicyAsync(cancellationToken);
+            if (_policyFreshUntil > _clock.Now)
+                await _queue.DrainAsync(_policy, cancellationToken);
+        }
+    }
+
+    private async Task ObserveAsync(CancellationToken cancellationToken)
     {
         if (!_configInitialized)
         {
@@ -82,7 +99,7 @@ public sealed class Worker : BackgroundService
             _nextConfigRefresh = _clock.Now.Add(_hostTrackingConfigProvider.RefreshInterval);
         }
 
-        if (_sleeping)
+        if (_sleeping || _locked)
         {
             _lastLoop = DateTimeOffset.MinValue;
             return;
@@ -118,6 +135,9 @@ public sealed class Worker : BackgroundService
             }
         }
 
+        // Never start a new interval using the previous heartbeat's profile.
+        _allowlistExpires = DateTimeOffset.MinValue;
+        await EnsurePolicyAsync(cancellationToken);
         var idleDuration = _idleMonitor.GetIdleDuration();
         if (idleDuration >= TimeSpan.FromSeconds(config.IdleThresholdSeconds))
         {
@@ -141,18 +161,23 @@ public sealed class Worker : BackgroundService
             return;
         }
 
+        if (sample is null)
+        {
+            await FlushElapsedAsync(now, cancellationToken, true, config);
+            ResetActiveTracking();
+            _lastLoop = now;
+            return;
+        }
+
         if (_activeSample is null)
         {
-            if (sample is not null)
-            {
-                await StartActiveSampleAsync(sample, now, cancellationToken);
-            }
+            await StartActiveSampleAsync(sample, now, cancellationToken);
 
             _lastLoop = now;
             return;
         }
 
-        if (sample is not null && HasChanged(sample))
+        if (HasChanged(sample))
         {
             await FlushElapsedAsync(now, cancellationToken, true, config);
             await StartActiveSampleAsync(sample, now, cancellationToken);
@@ -168,16 +193,15 @@ public sealed class Worker : BackgroundService
     private async Task StartActiveSampleAsync(DesktopWindowSample sample, DateTimeOffset start, CancellationToken cancellationToken)
     {
         _activeSample = sample;
+        _activeProfile = CurrentProfile;
         await ReportDiscoveryIfNeededAsync(sample, cancellationToken);
         _activeStart = start;
-        _logger.LogInformation("Active window: {Process} ({Path})",
-            sample.ProcessName,
-            sample.ProcessPath ?? "unknown");
     }
 
     private void ResetActiveTracking()
     {
         _activeSample = null;
+        _activeProfile = null;
         _activeStart = null;
     }
 
@@ -189,6 +213,11 @@ public sealed class Worker : BackgroundService
         }
 
         return !string.Equals(sample.ProcessName, _activeSample.ProcessName, StringComparison.OrdinalIgnoreCase)
+            || _activeProfile != CurrentProfile
+            || sample.Window != _activeSample.Window
+            || sample.ProcessId != _activeSample.ProcessId
+            || sample.Binding?.SelectionId != _activeSample.Binding?.SelectionId
+            || sample.Binding?.Repository != _activeSample.Binding?.Repository
             || !string.Equals(sample.ProcessPath, _activeSample.ProcessPath, StringComparison.OrdinalIgnoreCase);
     }
 
@@ -245,16 +274,19 @@ public sealed class Worker : BackgroundService
             return;
         }
 
-        var durationSeconds = Math.Max(1, (int)Math.Round(payload.Events[0].DurationMs / 1000.0));
-
-        try
+        var owner = _activeProfile == CurrentProfile ? _activeProfile : null;
+        if (owner is null)
         {
-            await _trustedUploadClient.PostSignedJsonAsync(HttpMethod.Post, "/api/upload", payload, cancellationToken);
-            _logger.LogInformation("Uploaded {Process} activity: {Seconds}s", sample.ProcessName, durationSeconds);
+            if (_clock.Now >= _nextProfileWarning)
+            {
+                _logger.LogWarning("Skipped desktop activity without a consistent profile");
+                _nextProfileWarning = _clock.Now.AddMinutes(1);
+            }
+            return;
         }
-        catch (Exception ex)
+        if (!_queue.Enqueue(payload with { ObserverProfile = owner }))
         {
-            _logger.LogWarning(ex, "Failed to upload desktop event");
+            _logger.LogError("Dropped new observer segment because the queue is full or unavailable");
         }
     }
 
@@ -274,6 +306,9 @@ public sealed class Worker : BackgroundService
         await ReportDiscoveryAsync(sample, cancellationToken);
     }
 
+    private DateTimeOffset _policyFreshUntil;
+    private string? CurrentProfile => _policyFreshUntil > _clock.Now ? _policy.ObserverProfile : null;
+
     private async Task EnsurePolicyAsync(CancellationToken cancellationToken)
     {
         if (_clock.Now < _allowlistExpires)
@@ -284,7 +319,9 @@ public sealed class Worker : BackgroundService
         try
         {
             var client = _httpClientFactory.CreateClient();
-            var response = await client.GetAsync($"{_options.ApiBaseUrl}/api/desktop/apps/policy", cancellationToken);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(1));
+            using var response = await client.GetAsync($"{_options.ApiBaseUrl}/api/desktop/apps/policy", timeout.Token);
             response.EnsureSuccessStatusCode();
             var dto = await response.Content.ReadFromJsonAsync<DesktopPolicyResponse>(cancellationToken: cancellationToken)
                 ?? DesktopPolicyResponse.Empty;
@@ -293,11 +330,14 @@ public sealed class Worker : BackgroundService
                 dto.DiscoveryEnabled,
                 dto.AllowedApps,
                 dto.IgnoredApps,
-                dto.Apps);
+                dto.Apps,
+                dto.ObserverProfile);
             _allowlistExpires = _clock.Now.Add(AllowlistTtl);
+            _policyFreshUntil = _allowlistExpires;
         }
         catch (Exception ex)
         {
+            _policyFreshUntil = DateTimeOffset.MinValue;
             _logger.LogWarning(ex, "Failed to refresh desktop app policy");
             _allowlistExpires = _clock.Now.AddSeconds(10);
         }
@@ -335,6 +375,18 @@ public sealed class Worker : BackgroundService
             ?.Events[0]
             .DisplayName ?? sample.ProcessName;
 
+    internal void SetLocked(bool locked)
+    {
+        _resetAfterResume = true;
+        _locked = locked;
+    }
+
+    private void OnSessionSwitch(object sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason == SessionSwitchReason.SessionLock) SetLocked(true);
+        if (e.Reason == SessionSwitchReason.SessionUnlock) SetLocked(false);
+    }
+
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
     {
         if (e.Mode == PowerModes.Suspend)
@@ -353,6 +405,7 @@ public sealed class Worker : BackgroundService
     public override void Dispose()
     {
         SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        SystemEvents.SessionSwitch -= OnSessionSwitch;
         base.Dispose();
     }
 
@@ -362,7 +415,8 @@ public sealed class Worker : BackgroundService
         bool? DiscoveryEnabled,
         IReadOnlyList<DesktopAppPolicyEntry>? AllowedApps,
         IReadOnlyList<DesktopAppPolicyEntry>? IgnoredApps,
-        IReadOnlyList<DesktopAppPolicyEntry>? Apps)
+        IReadOnlyList<DesktopAppPolicyEntry>? Apps,
+        string? ObserverProfile = null)
     {
         public static DesktopPolicyResponse Empty { get; } = new(
             null,

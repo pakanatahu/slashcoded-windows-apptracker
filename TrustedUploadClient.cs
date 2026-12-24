@@ -22,6 +22,8 @@ public sealed class TrustedUploadClient : ITrustedUploadClient
     private readonly ILogger<TrustedUploadClient> _logger;
     private readonly SemaphoreSlim _credentialsGate = new(1, 1);
     private TrustedSourceCredentials? _cachedCredentials;
+    private bool _requiresPairing;
+    internal ObserverPairing Pairing { get; init; } = ObserverPairing.Native();
 
     public TrustedUploadClient(
         IHttpClientFactory httpClientFactory,
@@ -37,6 +39,11 @@ public sealed class TrustedUploadClient : ITrustedUploadClient
 
     public async Task PostSignedJsonAsync(HttpMethod method, string path, object payload, CancellationToken cancellationToken)
     {
+        if (!Uri.TryCreate(_options.ApiBaseUrl, UriKind.Absolute, out var endpoint) ||
+            endpoint.Scheme is not ("http" or "https") || !IPAddress.TryParse(endpoint.DnsSafeHost, out var address) ||
+            !IPAddress.IsLoopback(address) || endpoint.UserInfo.Length != 0 || endpoint.PathAndQuery != "/" ||
+            endpoint.Fragment.Length != 0)
+            throw new InvalidOperationException("Trusted uploads require a direct loopback endpoint.");
         var normalizedPath = NormalizePath(path);
         var bodyBytes = JsonSerializer.SerializeToUtf8Bytes(payload, JsonOptions);
 
@@ -45,10 +52,22 @@ public sealed class TrustedUploadClient : ITrustedUploadClient
             throw new InvalidOperationException($"Upload payload exceeds {MaxRequestBytes} bytes limit.");
         }
 
-        var client = _httpClientFactory.CreateClient();
+        var client = _httpClientFactory.CreateClient(nameof(TrustedUploadClient));
         for (var attempt = 1; attempt <= MaxUploadAttempts; attempt++)
         {
             var credentials = await EnsureCredentialsAsync(cancellationToken);
+            if (payload is ObserverUploadRequest activity)
+            {
+                // Enrollment can switch credentials. Recheck the target on every signed attempt.
+                var policy = await client.GetFromJsonAsync<ReplayPolicy>(
+                    $"{_options.ApiBaseUrl.TrimEnd('/')}/api/desktop/apps/policy", cancellationToken);
+                if (!DesktopAppPolicy.ValidProfile(activity.ObserverProfile)
+                    || policy?.ObserverProfile != activity.ObserverProfile
+                    || policy?.MeasureEnabled != true
+                    || !DesktopAppPolicy.FromResponse(true, false, policy.AllowedApps, policy.IgnoredApps, null)
+                        .IsRecordable(activity.Events.Single().ProcessName, null))
+                    throw new InvalidOperationException("The current profile does not authorize this activity.");
+            }
             using var request = BuildSignedRequest(method, normalizedPath, bodyBytes, credentials);
             using var response = await client.SendAsync(request, cancellationToken);
 
@@ -59,12 +78,17 @@ public sealed class TrustedUploadClient : ITrustedUploadClient
 
             if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
             {
-                _logger.LogWarning("Trusted upload rejected with {Status}. Re-enrolling source before retry.", response.StatusCode);
-                await ResetCredentialsAsync(cancellationToken);
-                if (attempt < MaxUploadAttempts)
+                _logger.LogWarning("Upload rejected with {Status}. Paused for native pairing.", response.StatusCode);
+                await _credentialsGate.WaitAsync(CancellationToken.None);
+                try
                 {
-                    continue;
+                    if (ReferenceEquals(_cachedCredentials, credentials))
+                    {
+                        _cachedCredentials = null;
+                        _requiresPairing = true;
+                    }
                 }
+                finally { _credentialsGate.Release(); }
             }
             else if (response.StatusCode == HttpStatusCode.Conflict && attempt < MaxUploadAttempts)
             {
@@ -109,11 +133,6 @@ public sealed class TrustedUploadClient : ITrustedUploadClient
 
     private async Task<TrustedSourceCredentials> EnsureCredentialsAsync(CancellationToken cancellationToken)
     {
-        if (_cachedCredentials is not null)
-        {
-            return _cachedCredentials;
-        }
-
         await _credentialsGate.WaitAsync(cancellationToken);
         try
         {
@@ -122,15 +141,17 @@ public sealed class TrustedUploadClient : ITrustedUploadClient
                 return _cachedCredentials;
             }
 
-            var stored = await _credentialStore.LoadAsync(cancellationToken);
+            var stored = _requiresPairing ? null : await _credentialStore.LoadAsync(cancellationToken);
             if (stored is not null)
             {
                 _cachedCredentials = stored;
                 return stored;
             }
 
-            var enrolled = await RegisterSourceAsync(cancellationToken);
+            var enrolled = await Pairing.EnrollAsync(_httpClientFactory.CreateClient(nameof(TrustedUploadClient)),
+                _options.ApiBaseUrl.TrimEnd('/'), MachineId, cancellationToken);
             await _credentialStore.SaveAsync(enrolled, cancellationToken);
+            _requiresPairing = false;
             _cachedCredentials = enrolled;
             return enrolled;
         }
@@ -138,43 +159,6 @@ public sealed class TrustedUploadClient : ITrustedUploadClient
         {
             _credentialsGate.Release();
         }
-    }
-
-    private async Task ResetCredentialsAsync(CancellationToken cancellationToken)
-    {
-        await _credentialsGate.WaitAsync(cancellationToken);
-        try
-        {
-            _cachedCredentials = null;
-            await _credentialStore.ClearAsync();
-        }
-        finally
-        {
-            _credentialsGate.Release();
-        }
-    }
-
-    private async Task<TrustedSourceCredentials> RegisterSourceAsync(CancellationToken cancellationToken)
-    {
-        var request = new
-        {
-            clientId = "desktop-observer",
-            clientType = "desktop",
-            machineId = ResolveMachineId(),
-            displayName = "Windows App Observer"
-        };
-
-        var client = _httpClientFactory.CreateClient();
-        using var response = await client.PostAsJsonAsync($"{_options.ApiBaseUrl.TrimEnd('/')}/api/security/sources/register", request, cancellationToken);
-        response.EnsureSuccessStatusCode();
-
-        var payload = await response.Content.ReadFromJsonAsync<RegisterResponse>(cancellationToken: cancellationToken);
-        if (payload is null || string.IsNullOrWhiteSpace(payload.SourceId) || string.IsNullOrWhiteSpace(payload.Secret))
-        {
-            throw new InvalidOperationException("Source registration response did not include source credentials.");
-        }
-
-        return new TrustedSourceCredentials(payload.SourceId, Encoding.UTF8.GetBytes(payload.Secret));
     }
 
     private static string GenerateNonce()
@@ -192,6 +176,8 @@ public sealed class TrustedUploadClient : ITrustedUploadClient
 
         return path.StartsWith('/') ? path : "/" + path;
     }
+
+    internal Func<string> MachineId { get; init; } = ResolveMachineId;
 
     private static string ResolveMachineId()
     {
@@ -218,5 +204,6 @@ public sealed class TrustedUploadClient : ITrustedUploadClient
         }
     }
 
-    private sealed record RegisterResponse(string SourceId, string Secret);
+    private sealed record ReplayPolicy(string? ObserverProfile, bool MeasureEnabled,
+        DesktopAppPolicyEntry[]? AllowedApps, DesktopAppPolicyEntry[]? IgnoredApps);
 }

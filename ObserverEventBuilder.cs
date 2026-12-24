@@ -43,7 +43,10 @@ public static class ObserverEventBuilder
                     Timezone: timezone.Timezone,
                     TimezoneOffsetMinutes: timezone.TimezoneOffsetMinutes,
                     TimezoneSource: timezone.TimezoneSource,
-                    WindowsTimezone: timezone.WindowsTimezone)
+                    WindowsTimezone: timezone.WindowsTimezone,
+                    Payload: sample.Binding is { } binding
+                        ? new FocusPayload("mapped", binding.Repository)
+                        : new FocusPayload("unmapped", null))
             ]);
     }
 

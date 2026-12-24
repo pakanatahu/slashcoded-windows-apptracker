@@ -51,30 +51,40 @@ public sealed class TrustedSourceCredentialStore
 
             return new TrustedSourceCredentials(persisted.SourceId, secretBytes);
         }
-        catch (CryptographicException ex)
+        catch (Exception ex) when (ex is CryptographicException or JsonException or FormatException)
         {
-            _logger.LogWarning(ex, "Stored trusted source credentials are no longer readable; removing and re-enrolling.");
-            DeleteCredentialFileIfPresent();
-            return null;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Unable to read trusted source credentials");
+            _logger.LogWarning("Stored credential is unreadable. Native pairing is required.");
             return null;
         }
     }
 
     public async Task SaveAsync(TrustedSourceCredentials credentials, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         Directory.CreateDirectory(Path.GetDirectoryName(_credentialFilePath)!);
         var protectedSecret = ProtectedData.Protect(credentials.Secret, null, DataProtectionScope.CurrentUser);
         var persisted = new PersistedCredentials(
             credentials.SourceId,
             Convert.ToBase64String(protectedSecret));
 
-        await using var stream = File.Create(_credentialFilePath);
-        await JsonSerializer.SerializeAsync(stream, persisted, JsonOptions, cancellationToken);
-        await stream.FlushAsync(cancellationToken);
+        var temporary = _credentialFilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        var created = false;
+        try
+        {
+            await using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                created = true;
+                await JsonSerializer.SerializeAsync(stream, persisted, JsonOptions, cancellationToken);
+                stream.Flush(flushToDisk: true);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temporary, _credentialFilePath, overwrite: true);
+            created = false;
+        }
+        finally
+        {
+            if (created) File.Delete(temporary);
+        }
     }
 
     public Task ClearAsync()
@@ -92,21 +102,6 @@ public sealed class TrustedSourceCredentialStore
         }
 
         return Task.CompletedTask;
-    }
-
-    private void DeleteCredentialFileIfPresent()
-    {
-        try
-        {
-            if (File.Exists(_credentialFilePath))
-            {
-                File.Delete(_credentialFilePath);
-            }
-        }
-        catch (Exception deleteEx)
-        {
-            _logger.LogWarning(deleteEx, "Unable to remove unreadable trusted source credentials");
-        }
     }
 
     private sealed record PersistedCredentials(string SourceId, string ProtectedSecret);

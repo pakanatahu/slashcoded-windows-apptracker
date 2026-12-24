@@ -17,7 +17,7 @@ Windows desktop activity observer used by Slashcoded Desktop. It measures foregr
 
 Set these under `Observer` in `appsettings.json`:
 
-- `ApiBaseUrl`: Base URL for the local API.
+- `ApiBaseUrl` must point directly to the local API on a numeric loopback address, such as `http://127.0.0.1:5292`.
 - `HeartbeatIntervalSeconds`: Polling interval for foreground window checks.
 - `SleepGapThresholdMinutes`: Gap duration that triggers a reset of observer state.
 
@@ -74,11 +74,23 @@ Foreground app event rules:
 - Idle cutoff closes the current segment and suppresses further focused slices until activity returns.
 - User return after idle starts a new segment instead of extending the pre-idle segment.
 
+### Foreground attribution
+
+Observed focus is an estimate based on one foreground window across all monitors. It does not prove that someone typed or worked. Changing the window, process or selected session ends the slice. Losing the foreground stops accrual. Locking discards the open partial slice. Activity resumes from a fresh sample after unlock.
+
+The standard build sends `payload.focus = "unmapped"`. A host can provide an in-process `ISelectedSessionSource` only if it can verify a single current selection for that exact window, process and sample time. Return null for missing or ambiguous selections. Use a stable positive selection ID that changes when the user switches sessions. Never infer a selection from a process name or a recent background event.
+
+A matching selection sends `payload.focus = "mapped"` and `payload.vcs_repo` with a canonical lower-case remote key such as `example.org/team/project`. Only plain dotted hosts and safe path components are supported. Window handles, process IDs and selection IDs stay in memory. The observer never reads titles or prompts.
+
 ### Trusted source enrollment
 
-Before signed uploads, the observer performs one-time enrollment with:
+Existing credentials continue to sign uploads. When a credential is missing or rejected, uploads pause. Pending activity stays encrypted on this computer under the queue limits below. Pairing never changes your tracking preference.
 
-`POST {ApiBaseUrl}/api/security/sources/register`
+1. When Windows App Observer shows a code, open **Review observer pairing requests** in the Slashcoded tray menu.
+2. Check that the request identifies **desktop-observer / desktop** and that all 16 characters match. If anything differs, deny the request and cancel the prompt.
+3. Choose **Pair** in the tray, then **OK** in the observer prompt within two minutes. If you cancel or the code expires, the observer can ask again after five minutes when an eligible upload is pending.
+
+The observer sends the same fields to `POST /api/security/sources/pairing` and `POST /api/security/sources/register`. The claim uses a one-use proof held in memory. An unapproved claim never authorizes an upload.
 
 Request body:
 
@@ -186,6 +198,18 @@ Notes:
 - Upload payloads above `16KB` are rejected client-side.
 
 The observer is designed to be source-agnostic. If your app exposes an HTTP API that accepts JSON activity events, you can reuse the observer to capture Windows app usage and feed your system.
+
+## Offline delivery
+
+Install a compatible receiver first. Its desktop policy must supply a stable, opaque `observerProfile` (64 uppercase hexadecimal characters) scoped to the local database and user. The observer refreshes the policy on each active heartbeat. It skips new intervals with missing or changing identity, including when policy is offline. Previously saved entries remain pending during outages. Older unowned records stay on disk and cannot be rebound automatically.
+
+The observer includes the original profile in the signed request and rechecks policy before each attempt, including after credential rotation. The receiver must reject a different profile before accepting `POST /api/upload`. A profile identifier is a routing constraint, never an authorization credential. Profiles share one capacity limit for each API destination.
+
+The worker saves each approved segment before signing and sending it. Windows protects pending data for the current user under `%LOCALAPPDATA%\Slashcoded\DesktopObserver\queue`, separately for each configured API base URL. Each entry holds one activity request, without credentials or signatures. A retry signs the same event again. Receivers must deduplicate identical events for the same user because a successful response can be lost.
+
+On startup and each awake heartbeat the worker needs a successful policy refresh within the last minute to replay. It checks up to 32 entries in age order, sends up to 16 and cancels delivery after one second. Failures pause delivery for 5 seconds, doubling to 5 minutes. Restart resets the delay. A persistent upload error can hold up later entries. Disabled or unapproved apps and unreadable entries stay on disk and are skipped. The observer deletes entries only after HTTP success.
+
+Each destination retains up to 4,096 entries of at most 16 KiB each, plus one temporary write. There is no automatic expiration. If full, oversized or unable to save, the worker logs an error and drops the incoming segment. Stop the observer before clearing pending data. Clearing it loses unsent activity.
 
 ## Notes
 

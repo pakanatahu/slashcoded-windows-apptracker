@@ -2,7 +2,8 @@ namespace Slashcoded.DesktopObserver;
 
 public sealed record ObserverUploadRequest(
     string ContractVersion,
-    IReadOnlyList<ObserverUploadEvent> Events);
+    IReadOnlyList<ObserverUploadEvent> Events,
+    string? ObserverProfile = null);
 
 public sealed record ObserverUploadEvent(
     string Kind,
@@ -17,4 +18,11 @@ public sealed record ObserverUploadEvent(
     string? Timezone = null,
     int? TimezoneOffsetMinutes = null,
     string? TimezoneSource = null,
-    string? WindowsTimezone = null);
+    string? WindowsTimezone = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    FocusPayload? Payload = null);
+
+public sealed record FocusPayload(string Focus,
+    [property: System.Text.Json.Serialization.JsonPropertyName("vcs_repo")]
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Repository);

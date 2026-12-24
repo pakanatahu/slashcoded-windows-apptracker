@@ -6,6 +6,40 @@ using Xunit;
 
 public sealed class ObserverEventBuilderTests
 {
+    [Fact]
+    public void MappedWirePayloadOnlyIncludesCanonicalKeyAndFocus()
+    {
+        var sample = Sample with { Window = 10, ProcessId = 42,
+            Selection = new SelectedSession(10, 42, 123, Sample.CapturedAt, "example.org/team/a") };
+        var request = ObserverEventBuilder.Build(sample, Sample.CapturedAt, Sample.CapturedAt.AddSeconds(2),
+            HostTrackingConfig.Default)!;
+        var element = JsonSerializer.SerializeToElement(request, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var payload = element.GetProperty("events")[0].GetProperty("payload");
+        Assert.Equal(2, payload.EnumerateObject().Count());
+        Assert.Equal("example.org/team/a", payload.GetProperty("vcs_repo").GetString());
+        Assert.Equal("mapped", payload.GetProperty("focus").GetString());
+    }
+
+    [Theory]
+    [InlineData(11, 42, 0, "example.org/team/repo")]
+    [InlineData(10, 43, 0, "example.org/team/repo")]
+    [InlineData(10, 42, -1, "example.org/team/repo")]
+    [InlineData(10, 42, 0, "https://secret@example.org/team/repo")]
+    [InlineData(10, 42, 0, "example.org/../repo")]
+    public void InvalidBindingNeverLeavesDevice(int hwnd, uint pid, int offset, string key)
+    {
+        var sample = Sample with { Window = 10, ProcessId = 42,
+            Selection = new SelectedSession(hwnd, pid, 123, Sample.CapturedAt.AddSeconds(offset), key) };
+        var request = ObserverEventBuilder.Build(sample, Sample.CapturedAt, Sample.CapturedAt.AddSeconds(2),
+            HostTrackingConfig.Default)!;
+        Assert.Null(request.Events.Single().Payload!.Repository);
+        var json = JsonSerializer.Serialize(request, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.DoesNotContain(key, json);
+        Assert.DoesNotContain("processId", json);
+        Assert.DoesNotContain("selection", json);
+        Assert.Contains("unmapped", json);
+    }
+
     private static readonly DesktopWindowSample Sample = new(
         ProcessName: "chrome",
         ProcessPath: @"C:\Program Files\Google\Chrome\Application\chrome.exe",

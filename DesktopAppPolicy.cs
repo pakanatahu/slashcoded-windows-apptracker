@@ -17,6 +17,10 @@ public sealed class DesktopAppPolicy
     public bool MeasureEnabled { get; }
 
     public bool DiscoveryEnabled { get; }
+    public string? ObserverProfile { get; private init; }
+
+    internal static bool ValidProfile(string? value) =>
+        value is { Length: 64 } && value.All(char.IsAsciiHexDigitUpper);
 
     public static DesktopAppPolicy Empty { get; } = new(
         measureEnabled: true,
@@ -33,7 +37,8 @@ public sealed class DesktopAppPolicy
         bool? discoveryEnabled,
         IEnumerable<DesktopAppPolicyEntry>? allowedApps,
         IEnumerable<DesktopAppPolicyEntry>? ignoredApps,
-        IEnumerable<DesktopAppPolicyEntry>? legacyApps)
+        IEnumerable<DesktopAppPolicyEntry>? legacyApps,
+        string? observerProfile = null)
     {
         var map = new Dictionary<string, DesktopAppPolicyEntry>(StringComparer.OrdinalIgnoreCase);
         foreach (var entry in allowedApps ?? [])
@@ -58,7 +63,10 @@ public sealed class DesktopAppPolicy
             }
         }
 
-        return new DesktopAppPolicy(measureEnabled ?? true, discoveryEnabled ?? true, map);
+        return new DesktopAppPolicy(measureEnabled ?? true, discoveryEnabled ?? true, map)
+        {
+            ObserverProfile = ValidProfile(observerProfile) ? observerProfile : null
+        };
     }
 
     private static void AddEntry(
